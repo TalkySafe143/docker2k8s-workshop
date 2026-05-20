@@ -1,0 +1,199 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ecommerce}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ecommerce}
+      POSTGRES_DB: ${POSTGRES_DB:-products}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - ecommerce
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ecommerce} -d ${POSTGRES_DB:-products}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  mongo:
+    image: mongo:7
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME:-ecommerce}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:-ecommerce}
+    volumes:
+      - mongo_data:/data/db
+    networks:
+      - ecommerce
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "mongosh",
+          "-u",
+          "${MONGO_INITDB_ROOT_USERNAME:-ecommerce}",
+          "-p",
+          "${MONGO_INITDB_ROOT_PASSWORD:-ecommerce}",
+          "--authenticationDatabase",
+          "admin",
+          "--eval",
+          "db.adminCommand('ping')",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    networks:
+      - ecommerce
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-ecommerce}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:-ecommerce}
+      RABBITMQ_DEFAULT_VHOST: ${RABBITMQ_DEFAULT_VHOST:-ecommerce}
+    ports:
+      - "15672:15672"
+    networks:
+      - ecommerce
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 10s
+      retries: 10
+
+  products:
+    build: ./products
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-ecommerce}:${POSTGRES_PASSWORD:-ecommerce}@postgres:5432/${POSTGRES_DB:-products}?sslmode=disable
+      PORT: "8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - ecommerce
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  orders:
+    build: ./orders
+    environment:
+      MONGODB_URL: mongodb://${MONGO_INITDB_ROOT_USERNAME:-ecommerce}:${MONGO_INITDB_ROOT_PASSWORD:-ecommerce}@mongo:27017/orders?authSource=admin
+      PRODUCTS_URL: http://products:8080
+      RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:-ecommerce}:${RABBITMQ_DEFAULT_PASS:-ecommerce}@rabbitmq:5672/${RABBITMQ_DEFAULT_VHOST:-ecommerce}
+      PORT: "8000"
+    depends_on:
+      mongo:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      products:
+        condition: service_healthy
+    networks:
+      - ecommerce
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  notifications-worker:
+    build: ./notifications-worker
+    environment:
+      RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:-ecommerce}:${RABBITMQ_DEFAULT_PASS:-ecommerce}@rabbitmq:5672/${RABBITMQ_DEFAULT_VHOST:-ecommerce}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - ecommerce
+    restart: unless-stopped
+
+  api-gateway:
+    build: ./api-gateway
+    ports:
+      - "3001:3001"
+    environment:
+      PORT: "3001"
+      AUTH_TOKEN: ${AUTH_TOKEN:-demo-secret-token-change-me}
+      PRODUCTS_URL: http://products:8080
+      ORDERS_URL: http://orders:8000
+      REDIS_URL: redis://redis:6379
+      CACHE_TTL_SECONDS: "60"
+      CORS_ORIGIN: http://localhost:3000
+    depends_on:
+      redis:
+        condition: service_healthy
+      products:
+        condition: service_healthy
+      orders:
+        condition: service_healthy
+    networks:
+      - ecommerce
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:3001/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  web:
+    build:
+      context: ./web
+      args:
+        VITE_API_URL: http://localhost:3001
+    ports:
+      - "3000:80"
+    depends_on:
+      api-gateway:
+        condition: service_healthy
+    networks:
+      - ecommerce
+    restart: unless-stopped
+
+  jmeter:
+    image: alpine/jmeter:latest
+    profiles: ["stress"]
+    depends_on:
+      api-gateway:
+        condition: service_healthy
+    environment:
+      AUTH_TOKEN: ${AUTH_TOKEN:-demo-secret-token-change-me}
+    volumes:
+      - ./jmeter/plans:/plans:ro
+      - ./jmeter/results:/results
+    networks:
+      - ecommerce
+    command:
+      - -n
+      - -t
+      - /plans/ecommerce-load.jmx
+      - -l
+      - /results/result.jtl
+      - -e
+      - -o
+      - /results/html-report
+      - -Jtarget.host=api-gateway
+      - -Jtarget.port=3001
+      - -Jauth.token=${AUTH_TOKEN:-demo-secret-token-change-me}
+
+networks:
+  ecommerce:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  mongo_data:
